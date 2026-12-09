@@ -38,3 +38,15 @@
 ## 5. 当前范围与运行边界
 - 纯 Python 3.11 标准库离线自足运行，不依赖第三方包、外网遥测或分布式消息队列。
 - 已知非目标范围：不包含船舶稳性水动力有限元求解器，也不包含跨港务局多机房分布式共识锁。
+
+## 6. 开航前打包 incident 硬化增量（潮位断流 / 混批内存 / 契约并发 / 航次更正 / 放行裁定）
+| 需求 | 设计策略 | 代码实现 | 验证 |
+|---|---|---|---|
+| 断流兜底后混批特征与逐条结果不一致 | 打包全链路共享 `score_item` 唯一评分核心；以 `GaugeMuxDecision.resolved_tide_m` + 航线水深/高程重算 UKC→清除比→应力派生链，公式与 `draft_schema_bridge` DAG 一致且幂等；`/stow/pack` 先解析潮位再桥接 | `stow_batch_packer/service.py::align_slot_raw_vector/score_item/evaluate_request`，`server.py` pack 处理器 | `tests/test_hardening_requirements.py::TestTideFallbackDerivedAlignment`，`fault_replay` 对齐检查 |
+| 乱序混批与空槽改变逐条评分 | 逐条摘要去除槽位序号（按 `vehicle_id` 索引）；掩码仅作用于聚合；`verify_order_and_slot_invariance` 按键比对任意乱序/混批/补齐 | `stow_batch_packer/service.py` | `TestOrderShuffleEmptySlotInvariance`，fuzz 顺序检查 |
+| 长短车道混批峰值内存猛涨 | 新增仅存有效槽位的 `array('d')` 平面紧凑格式与分块构建；与稠密矩形逐值对账；`bench` 用 tracemalloc 量化峰值（实测下降 > 50%） | `stow_batch_packer/{contracts,service,memory_profile}.py` | `TestCompactMemoryHalving`，`cli bench --assert-halved` |
+| 契约并发升版/回滚后失效帧发布 | 发布闸门在 WAL 存储可重入锁内重读活动快照并比对 `(version, config_hash)`，批量全或无；拒绝留痕；管线尾在同一线性化点完成契约校验→航次 CAS→审计→登记 | `stow_batch_packer/publish.py`，`pipeline.FerryBerthFeaturePipeline.publish_frame/govern_packed_batch`，`contract_wal_db.serialization_lock` | `TestContractPublishGate`，HTTP 409 用例 |
+| 同航次潮位更正后旧批次重试覆盖新结果 | `(route, voyage)` 单调修订 CAS：旧修订提交拒绝且不改写；同内容重试幂等；事件 SHA-256 链 + 可选 SQLite WAL 持久化（跨 CLI 进程生效） | `voyage_tide_guard/{contracts,service,storage}.py` | `TestVoyageTideRevisionCas`、`TestVoyageStorePersistence`，跨进程 CLI 验证 |
+| 整批重算耽误未受影响航次，需裁定范围并留依据 | `ReleaseScopeArbiterService` 按显式规则把批次判为 `RECOMPUTE/RELEASE_AS_IS/BLOCK_PUBLISH`，逐批留存命中规则与比对依据；决策哈希链 + 原子导出/JSONL；`run_scoped_recompute` 仅重放受影响集合、分块并画像内存 | `release_scope_arbiter/`，`pipeline.record_tide_correction/arbitrate_release_scope/run_scoped_recompute`，HTTP `/api/v1/release/*`、`/api/v1/voyage/tide-correction`，CLI `scope` | `TestScopeArbitrationEvidence`、`TestHttpHardeningEndpoints`，fuzz 范围检查 |
+| 终端探测/压测/对抗验证 | 新增 CLI `bench`、`fuzz`（别名 `fault-replay`）、`scope`，`demo` 增加 `run` 别名；`conftest.py` 保证裸 pytest 可导入 src 布局 | `cli.py`、`fault_replay.py`、根 `conftest.py`、`tests/conftest.py` | `TestCliHardeningCommands`、全套 70 测试 |
+

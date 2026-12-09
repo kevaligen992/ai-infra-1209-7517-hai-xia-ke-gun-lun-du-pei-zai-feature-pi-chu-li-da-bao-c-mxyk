@@ -38,11 +38,27 @@ $$z(x) = \frac{x - \mu}{\sqrt{\sigma^2 + \varepsilon}}, \quad \varepsilon = 10^{
 - 打包维度为 `[batch_size, max_slots, feat_dim]`，配套布尔/二进制 `valid_mask`（`1` 为有效待装车槽位，`0` 为补齐槽位）。
 - 任意归约（槽位均值、最大轴载压力、有效加权和）仅在 `valid_mask == 1` 的索引上执行；`valid_mask == 0` 位置在输出帧强制清零。
 - 不变量：同一车辆清单在 `batch=1` 与混合补齐 `batch=8` 中对应有效槽位的特征差值 $\max |\Delta| < 10^{-9}$。
+- **逐条评分唯一核心**：`StowBatchPackerService.score_item` 是单条与混批共享的评分入口；`PackedBerthFrame.item_results` 按 `vehicle_id` 给出逐条原始/标准化向量、风险分与位置无关的 `feature_digest`。车辆行乱序、车道在批次中的位置变化、以及空槽/补齐噪声均不得改变同一 `vehicle_id` 的评分与摘要。
+- **潮位兜底派生对齐**：打包时以请求携带的 `GaugeMuxDecision.resolved_tide_m`（含 `CORRIDOR_BUOY` 高程补偿后或 `ROUTE_BASELINE` 兜底值）与航线 `chart_depth_m` 重算吃水派生链：
+  `ukc_margin_m = chart_depth_m + resolved_tide_m - vessel_draft_m`，
+  `effective_clearance_ratio = ukc_margin_m / max(0.5, vessel_draft_m)`，
+  `stow_stress_index = 0.45·axle_load_ratio + 0.30·(ramp_slope_deg/ramp_angle_limit_deg) + 0.25·max(0, 1-min(1.5, clearance_ratio))`，
+  与 `DraftSchemaBridgeService` 的 DAG 公式一致；管线先以同一潮位桥接，打包再对齐为幂等校验。`/api/v1/stow/pack` 必须先解析潮位再桥接车辆，禁止用默认潮位桥接。
+- **内存有界紧凑路径**：`pack_compact(requests, chunk_size)` 仅存储有效槽位的 `array('d')` float64 平面数组并按 `chunk_size` 分块；长短车道混批峰值内存相对全局矩形 Python float 路径显著下降（`cli bench` 实测下降 ≥ 50%），且紧凑路径与稠密帧有效槽位逐值一致（容差 `1e-12`）。
 
 ### 2.4 离线漂移与校准指标
 - **PSI**：对基线与当前分布按分箱占比 $p_i, q_i$ 使用平滑底数 $\epsilon = 10^{-6}$ 计算 $\sum_i (q_i - p_i) \ln(q_i / p_i)$。
 - **KS**：两经验分布函数最大垂直距离 $\sup_x |F_1(x) - F_2(x)|$。
 - **ECE**：按预测概率分箱计算 $\sum_b \frac{n_b}{N} |\text{acc}_b - \text{conf}_b|$；空分片返回 `EMPTY_SLICE`，全负例分桶返回 `ALL_NEGATIVE_BUCKET` 而不发生除零崩溃。
+
+### 2.5 契约发布闸门、航次修订 CAS 与放行范围裁定
+- **失效契约帧禁发**：每个 `PackedBerthFrame` 携带 `(contract_version, config_hash)`。发布前在 WAL 存储序列化锁内重读活动契约快照；任一不匹配即抛 `STALE_FRAME_CONTRACT`（HTTP 409 / CLI 退出码 1），帧不进入 `FramePublicationRegistry`，并写入拒绝证据。批量发布为全或无语义：批次中任一帧过期则整批不登记。契约升版/回滚与发布检查以同一把存储锁线性化，并发切换后旧版本帧不可能发布。
+- **同航次潮位修订 CAS**：以 `(route_code, voyage_id)` 为键维护单调 `tide_revision` 与已提交结果 `result_revision`。批次提交 `VoyageBatchCommit(tide_revision, result_digest, contract_version, config_hash)` 时：`tide_revision < result_revision` 一律抛 `STALE_TIDE_REVISION` 且不得覆盖已存结果；完全相同的 `(revision, digest, contract, hash)` 重试返回 `IDEMPOTENT_RETRY`；更新修订或正交的契约重算允许提交。修订、提交与拒绝尝试均写入 SHA-256 哈希链事件台账，可选 SQLite WAL 持久化（`*_voyage.sqlite`，不可写时回退临时目录），保证跨进程/CLI 重试同样受控。
+- **放行范围裁定与依据**：`ReleaseScopeArbiterService` 对注册的 `BatchScopeFingerprint` 按显式规则裁定：
+  - `TIDE_CORRECTION(route, voyage, revision)`：同航线且同航次且 `batch.tide_revision < change.revision`（或潮位基摘要不一致）→ `RECOMPUTE`（规则 `SCOPE_TIDE_VOYAGE_REVISION_STALE`）；同航次已现行 → `RELEASE_AS_IS`；其他航次/航线 → `RELEASE_AS_IS`（`SCOPE_TIDE_OTHER_VOYAGE_UNAFFECTED` / `SCOPE_TIDE_OTHER_ROUTE_UNAFFECTED`），确保未受影响航次不被整批重算拖累。
+  - `CONTRACT_CHANGE(version, hash)`：未发布且契约不匹配 → `BLOCK_PUBLISH`（`SCOPE_CONTRACT_STALE_UNPUBLISHED`，必须重算）；已发布帧为不可变哈希链证据 → `RELEASE_AS_IS`（`SCOPE_PUBLISHED_FRAME_IMMUTABLE`）。
+  - 每个 `ScopeDecision` 含逐批 `ScopeItemDecision`（命中规则与比对依据）、`decision_digest`，并追加到 SHA-256 证据链；可经 `GET /api/v1/release/decisions`、`POST /api/v1/release/arbitrate`、`POST /api/v1/release/recompute`、CLI `scope` 与原子 JSON 导出留档。
+  - `run_scoped_recompute` 仅重放裁定集合（`RECOMPUTE + BLOCK_PUBLISH`），按 `chunk_size` 分块并逐块 tracemalloc 峰值画像；`unaffected_voyages_replayed` 恒为 0。
 
 ## 3. 退化原因码与错误码表
 | 状态/错误码 | 触发模块 | 含义 |
@@ -55,5 +71,10 @@ $$z(x) = \frac{x - \mu}{\sqrt{\sigma^2 + \varepsilon}}, \quad \varepsilon = 10^{
 | `GAUGE_FALLBACK_BASELINE` | `gauge_outage_mux` | 实测与浮标均断流，已兜底至航线历史基线 |
 | `OOD_SURGE_REJECTED` | `gauge_outage_mux` | 水文自由能或 Z-范数越界，触发 OOD 拒判 |
 | `STALE_CONTRACT_VERSION` | `ferry_contract_vault` | 契约升版/回滚 `expected_version` 过期，乐观锁拒绝 |
+| `STALE_FRAME_CONTRACT` | `stow_batch_packer.publish` | 配载帧绑定的契约版本/哈希已失效（并发升版或回滚），发布闸门拒绝发布 |
+| `STALE_TIDE_REVISION` | `voyage_tide_guard` | 同航次潮位已更正到更新修订，旧批次重试低于已提交结果修订，CAS 拒绝覆盖 |
+| `STALE_TIDE_CORRECTION` | `voyage_tide_guard` | 乱序到达的潮位更正修订低于当前航次修订，拒绝入账 |
 | `UNWRITABLE_DB_FALLBACK` | `contract_wal_db` | 指定数据库路径不可写，已切换运行时兜底库 |
+| `UNWRITABLE_VOYAGE_DB_FALLBACK` | `voyage_tide_guard.storage` | 航次修订 SQLite 路径不可写，已切换临时目录兜底库 |
+| `SCOPE_TIDE_VOYAGE_REVISION_STALE` 等 `SCOPE_*` | `release_scope_arbiter` | 放行范围裁定的逐批命中规则与依据码（重算/放行/阻断） |
 | `EMPTY_SLICE` / `ALL_NEGATIVE_BUCKET` | `ferry_drift_probe` | 评估切片为空或无正例样本，已安全跳过除零计算 |

@@ -14,23 +14,43 @@ from ferry_berth_feats.draft_schema_bridge.contracts import DerivedGraphCycleErr
 from ferry_berth_feats.ferry_contract_vault.contracts import ContractUpgradeSpec
 from ferry_berth_feats.pipeline import FerryBerthFeaturePipeline
 from ferry_berth_feats.stow_batch_packer.contracts import StowPackRequest
+from ferry_berth_feats.stow_batch_packer.publish import StaleFrameContractError
+from ferry_berth_feats.voyage_tide_guard.contracts import StaleTideRevisionError
 
 ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "summary": "Liveness and active contract fingerprint"},
     {"method": "GET", "path": "/routes", "summary": "List all registered HTTP endpoints"},
     {"method": "GET", "path": "/api/v1/contract/current", "summary": "Inspect active contract & revision history"},
     {"method": "GET", "path": "/api/v1/audit/chain", "summary": "Inspect and verify SHA-256 provenance chain"},
+    {"method": "GET", "path": "/api/v1/publications", "summary": "List published frame receipts and contract-gate rejections"},
+    {"method": "GET", "path": "/api/v1/voyage/states", "summary": "Same-voyage tide revision states and hash-chained events"},
+    {"method": "GET", "path": "/api/v1/release/decisions", "summary": "Release-scope decisions and arbitration evidence ledger"},
     {"method": "POST", "path": "/api/v1/stream/guard", "summary": "Point-in-time causal cutoff for boarding stream"},
     {"method": "POST", "path": "/api/v1/schema/bridge", "summary": "Migrate v1/v2/v3 draft/axle/ramp & check DAG"},
     {"method": "POST", "path": "/api/v1/tide/welford", "summary": "Online Welford tidal & swell standardization"},
     {"method": "POST", "path": "/api/v1/gauge/mux", "summary": "3-tier tide-gauge fallback & OOD energy check"},
-    {"method": "POST", "path": "/api/v1/stow/pack", "summary": "Batch-invariant masked berth feature packing"},
+    {"method": "POST", "path": "/api/v1/stow/pack", "summary": "Tide-aligned batch-invariant masked packing + contract publish gate"},
     {"method": "POST", "path": "/api/v1/featurize", "summary": "Full end-to-end Ro-Ro berth featurization"},
     {"method": "POST", "path": "/api/v1/contract/upgrade", "summary": "WAL optimistic contract upgrade & cache purge"},
     {"method": "POST", "path": "/api/v1/contract/rollback", "summary": "WAL optimistic contract rollback & cache purge"},
     {"method": "POST", "path": "/api/v1/audit/export", "summary": "Atomic fsync + os.replace audit JSON export"},
     {"method": "POST", "path": "/api/v1/probe/drift", "summary": "Offline PSI/KS drift & calibration probe"},
+    {"method": "POST", "path": "/api/v1/voyage/tide-correction", "summary": "Register same-voyage tide correction and adjudicate scope"},
+    {"method": "POST", "path": "/api/v1/release/arbitrate", "summary": "Adjudicate recompute vs release scope with evidence"},
+    {"method": "POST", "path": "/api/v1/release/recompute", "summary": "Chunked scoped recompute of adjudicated batches only"},
 ]
+
+# Compatibility aliases for the governance endpoints (same handlers, alternate naming).
+GET_PATH_ALIASES: dict[str, str] = {
+    "/api/v1/scope/decisions": "/api/v1/release/decisions",
+    "/api/v1/voyage/revisions": "/api/v1/voyage/states",
+    "/api/v1/frame/publications": "/api/v1/publications",
+}
+POST_PATH_ALIASES: dict[str, str] = {
+    "/api/v1/recompute/arbitrate": "/api/v1/release/arbitrate",
+    "/api/v1/recompute/run": "/api/v1/release/recompute",
+    "/api/v1/voyage/correction": "/api/v1/voyage/tide-correction",
+}
 
 
 class FerryApiBadRequest(ValueError):
@@ -81,6 +101,7 @@ def create_berth_http_server(
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
+            path = GET_PATH_ALIASES.get(path, path)
             try:
                 if path == "/healthz":
                     snap = engine.contract_vault.current_snapshot()
@@ -149,6 +170,51 @@ def create_berth_http_server(
                     )
                     return
 
+                if path == "/api/v1/publications":
+                    self._send_envelope(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "data": {
+                                "receipts": engine.publish_registry.list_receipts(),
+                                "rejections": engine.publish_registry.list_rejections(),
+                                "stats": engine.publish_registry.stats(),
+                            },
+                        },
+                    )
+                    return
+
+                if path == "/api/v1/voyage/states":
+                    self._send_envelope(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "data": {
+                                "states": engine.voyage_guard.list_states(),
+                                "events": engine.voyage_guard.list_events(),
+                                "chain": engine.voyage_guard.verify_chain(),
+                                "stats": engine.voyage_guard.stats(),
+                            },
+                        },
+                    )
+                    return
+
+                if path == "/api/v1/release/decisions":
+                    self._send_envelope(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "data": {
+                                "decisions": engine.scope_arbiter.list_decisions(),
+                                "evidence": engine.scope_arbiter.list_evidence(),
+                                "ledger_verification": engine.scope_arbiter.verify_ledger(),
+                                "batches": engine.scope_arbiter.list_batches(),
+                                "stats": engine.scope_arbiter.stats(),
+                            },
+                        },
+                    )
+                    return
+
                 self._send_envelope(
                     HTTPStatus.NOT_FOUND,
                     {"ok": False, "error_code": "ROUTE_NOT_FOUND", "detail": f"Unknown path: {path}"},
@@ -161,6 +227,7 @@ def create_berth_http_server(
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            path = POST_PATH_ALIASES.get(path, path)
             try:
                 body = self._read_json_body()
                 if path == "/api/v1/stream/guard":
@@ -237,21 +304,52 @@ def create_berth_http_server(
                     if not isinstance(reqs_raw, list) or not reqs_raw:
                         raise FerryApiBadRequest("Requires non-empty list field 'requests'")
                     pack_reqs: list[StowPackRequest] = []
+                    mux_decisions: list[Any] = []
+                    hydro_contexts: list[dict[str, Any]] = []
+                    tide_revisions: dict[str, int] = {}
+                    top_level_revision = body.get("tide_revision")
                     for idx, item in enumerate(reqs_raw):
                         if not isinstance(item, dict) or not isinstance(item.get("vehicles"), list):
                             raise FerryApiBadRequest(f"Invalid pack request at index {idx}")
                         r_code = str(item.get("route_code", "HAIKOU_XUWEI"))
+                        # Resolve hydrology FIRST so outage fallback tide drives the draft
+                        # derived-feature bridge and the packer alignment (no default-tide drift).
                         mux_dec = engine.gauge_mux.resolve_hydrology(r_code, item.get("observations", []))
-                        vehicles = [engine.schema_bridge.bridge_record(v) for v in item["vehicles"]]
+                        mux_decisions.append(mux_dec)
+                        baseline = engine.gauge_mux.baselines.get(r_code)
+                        chart_depth = baseline.chart_depth_m if baseline else 7.8
+                        apron_elev = baseline.apron_elev_m if baseline else 4.2
+                        hydro = engine.hydro_context_for_route(r_code)
+                        hydro_contexts.append(hydro.to_dict())
+                        vehicles = [
+                            engine.schema_bridge.bridge_record(
+                                v,
+                                tide_height_m=mux_dec.resolved_tide_m,
+                                chart_depth_m=chart_depth,
+                                berth_apron_elev_m=apron_elev,
+                            )
+                            for v in item["vehicles"]
+                        ]
+                        voyage_id = item.get("voyage_id")
+                        request_id = str(item.get("request_id", f"REQ-{idx}"))
+                        item_revision = item.get("tide_revision", top_level_revision)
+                        if item_revision is not None and voyage_id is not None:
+                            tide_revisions[request_id] = int(item_revision)
                         pack_reqs.append(
                             StowPackRequest(
-                                request_id=str(item.get("request_id", f"REQ-{idx}")),
+                                request_id=request_id,
                                 route_code=r_code,
                                 vehicles=vehicles,
                                 mux_decision=mux_dec,
+                                hydro=hydro,
+                                voyage_id=str(voyage_id) if voyage_id is not None else None,
                             )
                         )
                     packed = engine.batch_packer.pack_batch(pack_reqs)
+                    if body.get("publish", True):
+                        governance = engine.govern_packed_batch(packed.frames, tide_revisions=tide_revisions)
+                    else:
+                        governance = {"publications": [], "voyage_commits": {}, "publish_stats": engine.publish_registry.stats()}
                     self._send_envelope(
                         HTTPStatus.OK,
                         {
@@ -262,6 +360,10 @@ def create_berth_http_server(
                                 "feature_dim": packed.feature_dim,
                                 "batch_digest": packed.batch_digest,
                                 "frames": [f.to_dict() for f in packed.frames],
+                                "mux_decisions": [d.to_dict() for d in mux_decisions],
+                                "hydro_contexts": hydro_contexts,
+                                "publications": governance["publications"],
+                                "voyage_commits": governance["voyage_commits"],
                             },
                         },
                     )
@@ -280,6 +382,9 @@ def create_berth_http_server(
                         raw_vehicles=vehicles,
                         gauge_observations=list(body.get("observations", [])),
                         telemetry_history=list(body.get("telemetry_history", [])),
+                        voyage_id=body.get("voyage_id"),
+                        tide_revision=body.get("tide_revision"),
+                        tide_correction=body.get("tide_correction"),
                     )
                     self._send_envelope(HTTPStatus.OK, {"ok": True, "data": res})
                     return
@@ -337,6 +442,36 @@ def create_berth_http_server(
                     self._send_envelope(HTTPStatus.OK, {"ok": True, "data": rep.to_dict()})
                     return
 
+                if path == "/api/v1/voyage/tide-correction":
+                    if not body.get("route_code") or not body.get("voyage_id") or body.get("corrected_tide_m") is None:
+                        raise FerryApiBadRequest("Requires 'route_code', 'voyage_id', and 'corrected_tide_m'")
+                    out = engine.record_tide_correction(
+                        body, auto_arbitrate=bool(body.get("arbitrate", True))
+                    )
+                    self._send_envelope(HTTPStatus.OK, {"ok": True, "data": out})
+                    return
+
+                if path == "/api/v1/release/arbitrate":
+                    trigger = body.get("trigger")
+                    change = body.get("change")
+                    if trigger not in {"TIDE_CORRECTION", "CONTRACT_CHANGE", "MANUAL_SCOPE"} or not isinstance(change, dict):
+                        raise FerryApiBadRequest(
+                            "Requires 'trigger' in TIDE_CORRECTION/CONTRACT_CHANGE/MANUAL_SCOPE and dict 'change'"
+                        )
+                    out = engine.arbitrate_release_scope(
+                        str(trigger), change, batch_ids=body.get("batch_ids")
+                    )
+                    self._send_envelope(HTTPStatus.OK, {"ok": True, "data": out})
+                    return
+
+                if path == "/api/v1/release/recompute":
+                    decision = body.get("decision_id") or body.get("decision")
+                    if decision is None:
+                        raise FerryApiBadRequest("Requires 'decision_id' or 'decision'")
+                    out = engine.run_scoped_recompute(decision, chunk_size=int(body.get("chunk_size", 16)))
+                    self._send_envelope(HTTPStatus.OK, {"ok": True, "data": out})
+                    return
+
                 self._send_envelope(
                     HTTPStatus.NOT_FOUND,
                     {"ok": False, "error_code": "ROUTE_NOT_FOUND", "detail": f"Unknown path: {path}"},
@@ -352,6 +487,10 @@ def create_berth_http_server(
                         "detail": str(exc),
                     },
                 )
+            except StaleFrameContractError as exc:
+                self._send_envelope(HTTPStatus.CONFLICT, {"ok": False, **exc.to_dict()})
+            except StaleTideRevisionError as exc:
+                self._send_envelope(HTTPStatus.CONFLICT, {"ok": False, **exc.to_dict()})
             except DerivedGraphCycleError as exc:
                 self._send_envelope(
                     HTTPStatus.BAD_REQUEST,

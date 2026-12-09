@@ -102,6 +102,16 @@ class FerryContractWalStore:
         finally:
             conn.close()
 
+    @contextmanager
+    def serialization_lock(self) -> Iterator[threading.RLock]:
+        """Hold the store-wide reentrant lock used by every WAL mutation/read transaction.
+
+        Publication gates use this to make snapshot re-read + frame registration a single
+        linearization point against concurrent upgrade/rollback ``BEGIN IMMEDIATE`` commits.
+        """
+        with self._lock:
+            yield self._lock
+
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")

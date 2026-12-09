@@ -12,6 +12,10 @@ __all__ = [
     "ferry_contract_vault",
     "roro_feat_audit",
     "ferry_drift_probe",
+    "voyage_tide_guard",
+    "release_scope_arbiter",
+    "governance",
+    "fault_replay",
 ]
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
